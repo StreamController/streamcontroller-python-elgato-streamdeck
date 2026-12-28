@@ -55,11 +55,15 @@ class UlanziD200(StreamDeck):
       other Ulanzi D200 clients such as homedeck operate); the device merges
       an upload into the currently displayed buttons rather than replacing
       them, so a partial-page upload never clears keys it doesn't mention.
+      Only the keys that changed are uploaded: sending the whole page makes
+      the device redraw every key, which is visible as flicker whenever a
+      single key (e.g. a clock) updates every second.
     - Icons appear to be cached by filename on the device, not by content:
       re-uploading a key's icon under the same "<key>.png" name can leave
       the old image on screen even though the upload was accepted without
-      error. Each update therefore uses a fresh, never-reused filename
-      ("<key>_<revision>.png").
+      error. The cache appears to outlive the connection, so filenames must
+      not be reused by a later session either. Each update therefore uses a
+      fresh filename ("<key>_<session>_<revision>.png").
 
     Threading model: a single background "send worker" thread owns every
     write to the device - the periodic keep-alive/priming pings as well as
@@ -111,6 +115,8 @@ class UlanziD200(StreamDeck):
     _PRIMING_INTERVAL = 1.0
     _FLUSH_DEBOUNCE_SECONDS = 0.3
     _SEND_POLL_SECONDS = 0.2
+    _RETRY_SECONDS = (1.0, 2.0, 5.0)  # wait after the 1st, 2nd, 3rd+ failed upload
+    _FULL_REFRESH_SECONDS = 4.0  # after the first successful upload
 
     # Sentinel command values (no real protocol command is negative), used
     # to ask the send worker to do something other than write a plain
@@ -133,11 +139,20 @@ class UlanziD200(StreamDeck):
         self._manifest_lock = threading.Lock()
         self._manifest: dict[str, dict] = {}
         self._icons: dict[str, bytes] = {}
+        # Never reset, so that no filename is ever reused (see class docstring).
         self._icon_revision: dict[int, int] = {}
+        self._session_tag = f"{time.time_ns() // 1_000_000:x}"
+        # Slots changed since the last successful upload.
+        self._dirty_slots: set[str] = set()
         self._flush_timer: threading.Timer | None = None
 
         self._last_keepalive = 0.0
         self._last_priming = 0.0
+        # Used only by the send worker (monotonic times; None = not planned).
+        self._failed_flushes = 0
+        self._retry_at: float | None = None
+        self._full_refresh_at: float | None = None
+        self._full_refresh_done = False
         self._send_queue: "queue.Queue[tuple[int, bytes]]" = queue.Queue()
         self._send_stop = threading.Event()
         self._send_thread: threading.Thread | None = None
@@ -154,6 +169,10 @@ class UlanziD200(StreamDeck):
         # a keep-alive/priming send is already overdue.
         self._last_keepalive = time.monotonic()
         self._last_priming = time.monotonic()
+        self._failed_flushes = 0
+        self._retry_at = None
+        self._full_refresh_at = None
+        self._full_refresh_done = False
         self._send_stop.clear()
         self._send_thread = threading.Thread(
             target=self._send_worker, name="UlanziD200SendWorker", daemon=True
@@ -174,6 +193,8 @@ class UlanziD200(StreamDeck):
                 command, data = None, None
 
             try:
+                self._run_planned_uploads()
+
                 if command == self._FORCE_KEEPALIVE:
                     self._write_keepalive_now()
                     continue
@@ -197,6 +218,19 @@ class UlanziD200(StreamDeck):
                 logging.exception("UlanziD200: send worker iteration failed")
                 continue
 
+    def _run_planned_uploads(self) -> None:
+        """Retry a failed upload, or send the whole page once after opening,
+        when due. Only called from the send worker thread."""
+        now = time.monotonic()
+        if self._full_refresh_at is not None and now >= self._full_refresh_at:
+            self._full_refresh_at = None
+            self._full_refresh_done = True
+            with self._manifest_lock:
+                self._dirty_slots = set(self._manifest)
+            self._flush_buttons_now()
+        elif self._retry_at is not None and now >= self._retry_at:
+            self._flush_buttons_now()
+
     # -- low level packet helpers --------------------------------------------
 
     @classmethod
@@ -219,23 +253,25 @@ class UlanziD200(StreamDeck):
             packets.append(chunk.ljust(cls._CHUNK_SIZE, b"\x00"))
         return packets
 
-    def _write_now(self, command: int, data: bytes) -> None:
+    def _write_now(self, command: int, data: bytes) -> bool:
         """Frame `data` into packets and write them to the device
         synchronously. Only ever called from the send worker thread - never
         call this directly from set_key_image()/set_brightness()/etc.,
         which must go through _enqueue() instead so every write stays
-        serialized on that one thread."""
+        serialized on that one thread. Returns False if the write failed."""
         try:
             packets = self._build_packets(command, data)
             with self.update_lock:
                 for packet in packets:
                     self.device.write(packet)
+            return True
         except TransportError:
             # Expected during a disconnect/reconnect cycle; the caller
             # doesn't need every transient write failure logged as an
             # error, only unexpected bugs (handled by the worker's own
             # except Exception, above).
             logging.debug("UlanziD200: write failed (device likely disconnected)", exc_info=True)
+            return False
 
     def _write_keepalive_now(self) -> None:
         """Send one keep-alive packet immediately and reset the periodic
@@ -261,17 +297,41 @@ class UlanziD200(StreamDeck):
         self._write_now(self._OUT_SET_BUTTONS, self._priming_zip())
 
     def _flush_buttons_now(self) -> None:
-        """Upload the current contents of self._manifest/self._icons as one
-        combined multi-key upload. Called by the send worker in response to
-        a debounced set_key_image() burst (see _schedule_flush())."""
+        """Upload the keys that changed since the last successful upload as
+        one combined multi-key upload. Called by the send worker in response
+        to a debounced set_key_image() burst (see _schedule_flush()) and by
+        _run_planned_uploads()."""
         with self._manifest_lock:
             self._flush_timer = None
-            manifest_snapshot = dict(self._manifest)
-            icons_snapshot = dict(self._icons)
+            dirty = self._dirty_slots
+            self._dirty_slots = set()
+            manifest_snapshot = {slot: self._manifest[slot] for slot in dirty if slot in self._manifest}
+            wanted_icons = {
+                entry["ViewParam"][0]["Icon"].removeprefix("icons/") for entry in manifest_snapshot.values()
+            }
+            icons_snapshot = {name: data for name, data in self._icons.items() if name in wanted_icons}
+
+        self._retry_at = None
+        if not manifest_snapshot:
+            return
 
         zip_data = self._build_zip(manifest_snapshot, icons_snapshot)
         self._last_priming = time.monotonic()
-        self._write_now(self._OUT_SET_BUTTONS, zip_data)
+        if not self._write_now(self._OUT_SET_BUTTONS, zip_data):
+            # Put the keys back, or they would keep showing the old image.
+            with self._manifest_lock:
+                self._dirty_slots |= set(manifest_snapshot)
+            wait = self._RETRY_SECONDS[min(self._failed_flushes, len(self._RETRY_SECONDS) - 1)]
+            self._failed_flushes += 1
+            self._retry_at = time.monotonic() + wait
+            logging.debug("UlanziD200: upload of %d key(s) failed, retrying in %.0f s", len(manifest_snapshot), wait)
+            return
+
+        self._failed_flushes = 0
+        # An upload that was accepted without error right after opening may
+        # still not show up, so send the whole page once more a bit later.
+        if not self._full_refresh_done and self._full_refresh_at is None:
+            self._full_refresh_at = time.monotonic() + self._FULL_REFRESH_SECONDS
 
     @classmethod
     def _priming_zip(cls) -> bytes:
@@ -340,7 +400,10 @@ class UlanziD200(StreamDeck):
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
                 if dummy_extra:
-                    zf.writestr("_pad.txt", "x" * dummy_extra)
+                    # Stored, not deflated: a deflated run of "x" barely
+                    # grows (2000 bytes -> ~24), so it could hardly shift
+                    # the packet boundaries.
+                    zf.writestr("_pad.txt", "x" * dummy_extra, compress_type=zipfile.ZIP_STORED)
                 zf.writestr("manifest.json", json.dumps(manifest, sort_keys=True, separators=(",", ":"), indent=2))
                 for name, icon_data in icons.items():
                     zf.writestr(f"icons/{name}", icon_data)
@@ -382,6 +445,9 @@ class UlanziD200(StreamDeck):
         # instead of silently no-op'ing forever.
         super().open(resume_from_suspend)
         self._opened_once = True
+        with self._manifest_lock:
+            # A (re)opened device may show anything: send every known key.
+            self._dirty_slots = set(self._manifest)
         if self._send_thread is None or not self._send_thread.is_alive():
             self._start_send_worker()
 
@@ -401,7 +467,7 @@ class UlanziD200(StreamDeck):
         with self._manifest_lock:
             self._manifest = {}
             self._icons = {}
-            self._icon_revision = {}
+            self._dirty_slots = set()
         self._send_keepalive(force=True)
 
     def set_brightness(self, percent) -> None:
@@ -459,7 +525,7 @@ class UlanziD200(StreamDeck):
                 # though the new upload was accepted without error (see the
                 # class docstring).
                 self._icon_revision[key] = self._icon_revision.get(key, 0) + 1
-                icon_name = f"{key}_{self._icon_revision[key]}.png"
+                icon_name = f"{key}_{self._session_tag}_{self._icon_revision[key]}.png"
 
                 self._forget_icons_for_key(key, keep=icon_name)
 
@@ -468,6 +534,7 @@ class UlanziD200(StreamDeck):
                     "ViewParam": [{"Icon": f"icons/{icon_name}"}],
                 }
                 self._icons[icon_name] = bytes(image)
+                self._dirty_slots.add(slot)
 
             # Callers typically update one key at a time, often many keys in
             # quick succession (e.g. on page load). Debounce so a burst of
